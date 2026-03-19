@@ -143,6 +143,11 @@ impl NomadClient {
         Ok(self.get(&url).send().await?.json::<Vec<Deployment>>().await?)
     }
 
+    pub async fn list_deployment_allocations(&self, deployment_id: &str) -> Result<Vec<Allocation>> {
+        let url = format!("{}/v1/deployment/allocations/{}", self.base_url, deployment_id);
+        Ok(self.get(&url).send().await?.json::<Vec<Allocation>>().await?)
+    }
+
     pub async fn list_namespaces(&self) -> Result<Vec<Namespace>> {
         let url = format!("{}/v1/namespaces", self.base_url);
         Ok(self.get(&url).send().await?.json::<Vec<Namespace>>().await?)

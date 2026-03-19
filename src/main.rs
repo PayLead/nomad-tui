@@ -34,6 +34,7 @@ const MONITOR_RECONNECT_SECS: u64 = 5;
 #[derive(PartialEq)]
 enum ActivePane {
     Deployments,
+    DeploymentAllocations,
     Jobs,
     Allocations,
     Monitor,
@@ -57,11 +58,12 @@ struct App {
     jobs_last_refresh: Instant,
     selected_namespace: String,
 
-    // Allocations
+    // Allocations (job or deployment)
     allocations: Vec<Allocation>,
     allocations_table_state: TableState,
     allocations_last_refresh: Instant,
     current_job: Option<Job>,
+    current_deployment: Option<Deployment>,
 
     // Monitor
     monitor_lines: VecDeque<String>,
@@ -78,6 +80,7 @@ struct App {
     // General
     active_pane: ActivePane,
     error: Option<String>,
+    refresh_interval_secs: u64,
 }
 
 impl App {
@@ -96,6 +99,7 @@ impl App {
             allocations_table_state: TableState::default(),
             allocations_last_refresh: expired,
             current_job: None,
+            current_deployment: None,
             monitor_lines: VecDeque::new(),
             monitor_list_state: ListState::default(),
             monitor_auto_scroll: true,
@@ -106,6 +110,18 @@ impl App {
             namespaces_need_load: false,
             active_pane: ActivePane::Jobs,
             error: None,
+            refresh_interval_secs: 10,
+        }
+    }
+
+    fn last_refresh_elapsed(&self) -> Option<Duration> {
+        match self.active_pane {
+            ActivePane::Deployments => Some(self.deployments_last_refresh.elapsed()),
+            ActivePane::DeploymentAllocations | ActivePane::Allocations => {
+                Some(self.allocations_last_refresh.elapsed())
+            }
+            ActivePane::Jobs => Some(self.jobs_last_refresh.elapsed()),
+            ActivePane::Monitor => None,
         }
     }
 
@@ -210,6 +226,17 @@ impl App {
         }
     }
 
+    fn open_deployment_allocations(&mut self) {
+        let Some(idx) = self.deployments_table_state.selected() else { return };
+        let Some(dep) = self.deployments.get(idx) else { return };
+        self.current_deployment = Some(dep.clone());
+        self.current_job = None;
+        self.allocations = vec![];
+        self.allocations_table_state = TableState::default();
+        self.allocations_last_refresh = Instant::now() - Duration::from_secs(60);
+        self.active_pane = ActivePane::DeploymentAllocations;
+    }
+
     /// Open allocations view for the currently selected job.
     fn open_allocations(&mut self) {
         let Some(idx) = self.jobs_table_state.selected() else {
@@ -302,6 +329,7 @@ fn ui(frame: &mut Frame, app: &mut App) {
     let chunks = Layout::vertical([
         Constraint::Length(3), // tabs
         Constraint::Min(0),    // content
+        Constraint::Length(1), // help bar
         Constraint::Length(1), // status bar
     ])
     .split(area);
@@ -309,7 +337,7 @@ fn ui(frame: &mut Frame, app: &mut App) {
     // Tab bar — Allocations is a sub-view of Jobs, so Jobs tab stays selected
     let tab_index = match app.active_pane {
         ActivePane::Jobs | ActivePane::Allocations => 0,
-        ActivePane::Deployments => 1,
+        ActivePane::Deployments | ActivePane::DeploymentAllocations => 1,
         ActivePane::Monitor => 2,
     };
     let ns_label = format!(" {} ", app.selected_namespace);
@@ -329,6 +357,7 @@ fn ui(frame: &mut Frame, app: &mut App) {
 
     match app.active_pane {
         ActivePane::Deployments => render_deployments(frame, app, chunks[1]),
+        ActivePane::DeploymentAllocations => render_deployment_allocations(frame, app, chunks[1]),
         ActivePane::Jobs => render_jobs(frame, app, chunks[1]),
         ActivePane::Allocations => render_allocations(frame, app, chunks[1]),
         ActivePane::Monitor => render_monitor(frame, app, chunks[1]),
@@ -341,7 +370,10 @@ fn ui(frame: &mut Frame, app: &mut App) {
     } else {
         match app.active_pane {
             ActivePane::Deployments => {
-                "  Tab Switch pane   \u{2191}/\u{2193} Navigate   r Refresh   q Quit"
+                "  Tab Switch pane   \u{2191}/\u{2193} Navigate   Enter Allocations   f Filter   r Refresh   q Quit"
+            }
+            ActivePane::DeploymentAllocations => {
+                "  Esc Back   \u{2191}/\u{2193} Navigate   r Refresh   q Quit"
             }
             ActivePane::Jobs => {
                 "  Tab Switch pane   \u{2191}/\u{2193} Navigate   Enter Allocations   n Namespace   r Refresh   q Quit"
@@ -357,6 +389,20 @@ fn ui(frame: &mut Frame, app: &mut App) {
     frame.render_widget(
         Paragraph::new(help).style(Style::default().fg(Color::DarkGray)),
         chunks[2],
+    );
+
+    // Status bar
+    let last_refresh_text = match app.last_refresh_elapsed() {
+        Some(elapsed) => format!("{}s ago", elapsed.as_secs()),
+        None => "streaming".to_string(),
+    };
+    let status = format!(
+        "  Refresh: {}s   Last: {}   +/- to adjust",
+        app.refresh_interval_secs, last_refresh_text,
+    );
+    frame.render_widget(
+        Paragraph::new(status).style(Style::default().fg(Color::DarkGray)),
+        chunks[3],
     );
 
     if show_popup {
@@ -553,6 +599,74 @@ fn render_allocations(frame: &mut Frame, app: &mut App, area: Rect) {
     frame.render_stateful_widget(table, area, &mut app.allocations_table_state);
 }
 
+fn render_deployment_allocations(frame: &mut Frame, app: &mut App, area: Rect) {
+    let dep_label = app
+        .current_deployment
+        .as_ref()
+        .map(|d| format!("{}@v{}", d.job_id, d.job_version))
+        .unwrap_or_else(|| "?".to_string());
+    let title = if let Some(err) = &app.error {
+        format!(" Allocations [deployment: {dep_label}] — Error: {err} ")
+    } else {
+        format!(" Allocations [deployment: {dep_label}] ({} total) ", app.allocations.len())
+    };
+
+    let header = Row::new(vec![
+        Cell::from("Name").style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+        Cell::from("Task Group")
+            .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+        Cell::from("Node")
+            .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+        Cell::from("Client Status")
+            .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+        Cell::from("Desired")
+            .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+        Cell::from("ID").style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+    ])
+    .height(1);
+
+    let rows: Vec<Row> = app
+        .allocations
+        .iter()
+        .map(|a| {
+            let short_id = &a.id[..8.min(a.id.len())];
+            let node = if a.node_name.is_empty() {
+                &a.node_id[..8.min(a.node_id.len())]
+            } else {
+                &a.node_name
+            };
+            Row::new(vec![
+                Cell::from(a.name.clone()),
+                Cell::from(a.task_group.clone()),
+                Cell::from(node.to_string()),
+                Cell::from(Span::styled(
+                    a.client_status.clone(),
+                    Style::default().fg(status_color(&a.client_status)),
+                )),
+                Cell::from(a.desired_status.clone()),
+                Cell::from(short_id.to_string()),
+            ])
+        })
+        .collect();
+
+    let table = Table::new(
+        rows,
+        [
+            Constraint::Percentage(25),
+            Constraint::Percentage(15),
+            Constraint::Percentage(20),
+            Constraint::Percentage(15),
+            Constraint::Percentage(10),
+            Constraint::Fill(1),
+        ],
+    )
+    .header(header)
+    .block(Block::default().borders(Borders::ALL).title(title))
+    .row_highlight_style(Style::default().add_modifier(Modifier::REVERSED));
+
+    frame.render_stateful_widget(table, area, &mut app.allocations_table_state);
+}
+
 fn render_monitor(frame: &mut Frame, app: &mut App, area: Rect) {
     let items: Vec<ListItem> = app
         .monitor_lines
@@ -664,11 +778,12 @@ async fn main() -> Result<()> {
     let mut terminal = Terminal::new(backend)?;
 
     let mut app = App::new(client.default_namespace.clone());
-    let refresh_interval = Duration::from_secs(10);
     let tick_rate = Duration::from_millis(250);
     let mut event_stream = EventStream::new();
 
     loop {
+        let refresh_interval = Duration::from_secs(app.refresh_interval_secs);
+
         // Drain monitor channel
         while let Ok(line) = monitor_rx.try_recv() {
             app.push_monitor_line(line);
@@ -736,6 +851,27 @@ async fn main() -> Result<()> {
             app.allocations_last_refresh = Instant::now();
         }
 
+        // Refresh deployment allocations
+        if app.active_pane == ActivePane::DeploymentAllocations
+            && app.allocations_last_refresh.elapsed() >= refresh_interval
+        {
+            if let Some(dep) = &app.current_deployment.clone() {
+                match client.list_deployment_allocations(&dep.id).await {
+                    Ok(allocs) => {
+                        app.allocations = allocs;
+                        app.error = None;
+                        if app.allocations_table_state.selected().is_none()
+                            && !app.allocations.is_empty()
+                        {
+                            app.allocations_table_state.select(Some(0));
+                        }
+                    }
+                    Err(e) => app.error = Some(e.to_string()),
+                }
+            }
+            app.allocations_last_refresh = Instant::now();
+        }
+
         // Load namespaces for the popup
         if app.namespaces_need_load {
             match client.list_namespaces().await {
@@ -779,23 +915,26 @@ async fn main() -> Result<()> {
                         KeyCode::Char('q') => break,
                         KeyCode::Esc => match app.active_pane {
                             ActivePane::Allocations => app.active_pane = ActivePane::Jobs,
+                            ActivePane::DeploymentAllocations => app.active_pane = ActivePane::Deployments,
                             _ => break,
                         },
                         KeyCode::Tab => {
                             app.active_pane = match app.active_pane {
                                 ActivePane::Jobs | ActivePane::Allocations => ActivePane::Deployments,
-                                ActivePane::Deployments => ActivePane::Monitor,
+                                ActivePane::Deployments | ActivePane::DeploymentAllocations => ActivePane::Monitor,
                                 ActivePane::Monitor => ActivePane::Jobs,
                             };
                         }
                         KeyCode::Down | KeyCode::Char('j') => match app.active_pane {
                             ActivePane::Deployments => app.deployments_next(),
+                            ActivePane::DeploymentAllocations => app.allocations_next(),
                             ActivePane::Jobs => app.jobs_next(),
                             ActivePane::Allocations => app.allocations_next(),
                             ActivePane::Monitor => app.monitor_scroll_down(),
                         },
                         KeyCode::Up | KeyCode::Char('k') => match app.active_pane {
                             ActivePane::Deployments => app.deployments_previous(),
+                            ActivePane::DeploymentAllocations => app.allocations_previous(),
                             ActivePane::Jobs => app.jobs_previous(),
                             ActivePane::Allocations => app.allocations_previous(),
                             ActivePane::Monitor => app.monitor_scroll_up(),
@@ -808,6 +947,8 @@ async fn main() -> Result<()> {
                         KeyCode::Enter => {
                             if app.active_pane == ActivePane::Jobs {
                                 app.open_allocations();
+                            } else if app.active_pane == ActivePane::Deployments {
+                                app.open_deployment_allocations();
                             }
                         }
                         KeyCode::Char('f') => {
@@ -821,12 +962,20 @@ async fn main() -> Result<()> {
                             ActivePane::Deployments => {
                                 app.deployments_last_refresh -= refresh_interval
                             }
-                            ActivePane::Jobs => app.jobs_last_refresh -= refresh_interval,
-                            ActivePane::Allocations => {
+                            ActivePane::DeploymentAllocations | ActivePane::Allocations => {
                                 app.allocations_last_refresh -= refresh_interval
                             }
+                            ActivePane::Jobs => app.jobs_last_refresh -= refresh_interval,
                             ActivePane::Monitor => {}
                         },
+                        KeyCode::Char('+') | KeyCode::Char('=') => {
+                            app.refresh_interval_secs =
+                                (app.refresh_interval_secs + 5).min(300);
+                        }
+                        KeyCode::Char('-') => {
+                            app.refresh_interval_secs =
+                                (app.refresh_interval_secs.saturating_sub(5)).max(5);
+                        }
                         KeyCode::Char('n') => {
                             if app.active_pane == ActivePane::Jobs {
                                 app.open_namespace_popup();
