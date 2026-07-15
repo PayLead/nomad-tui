@@ -24,12 +24,24 @@ use std::{
     io,
     time::{Duration, Instant},
 };
+use clap::Parser;
 use tokio::sync::mpsc;
 
 /// How many log lines to keep in the monitor buffer.
 const MONITOR_MAX_LINES: usize = 500;
-/// Seconds to wait before reconnecting to the monitor stream after it drops.
+/// Seconds to wait before reconnecting to the event stream after it drops.
 const MONITOR_RECONNECT_SECS: u64 = 5;
+
+#[derive(Parser)]
+#[command(name = "nomad-tui", about = "Terminal UI for Nomad")]
+struct Cli {
+    /// Event topics to subscribe to (comma-separated).
+    /// Each topic can be bare (e.g. Job) or qualified (e.g. Job:my-job-id).
+    /// Available: Job, Deployment, Evaluation, Node, Service, Allocation, ACLToken, ACLPolicy
+    /// Defaults to all topics when omitted.
+    #[arg(long, value_delimiter = ',')]
+    topics: Vec<String>,
+}
 
 #[derive(PartialEq)]
 enum ActivePane {
@@ -43,6 +55,12 @@ enum ActivePane {
 enum Modal {
     None,
     NamespaceSelector,
+    EventDetail(String), // pretty-printed JSON of the selected event
+}
+
+struct MonitorEntry {
+    display: String,
+    raw: serde_json::Value,
 }
 
 struct App {
@@ -66,9 +84,10 @@ struct App {
     current_deployment: Option<Deployment>,
 
     // Monitor
-    monitor_lines: VecDeque<String>,
+    monitor_entries: VecDeque<MonitorEntry>,
     monitor_list_state: ListState,
     monitor_auto_scroll: bool,
+    event_detail_scroll: u16,
 
     // Namespace popup
     modal: Modal,
@@ -81,6 +100,7 @@ struct App {
     active_pane: ActivePane,
     error: Option<String>,
     refresh_interval_secs: u64,
+    content_area_height: u16,
 }
 
 impl App {
@@ -100,9 +120,10 @@ impl App {
             allocations_last_refresh: expired,
             current_job: None,
             current_deployment: None,
-            monitor_lines: VecDeque::new(),
+            monitor_entries: VecDeque::new(),
             monitor_list_state: ListState::default(),
             monitor_auto_scroll: true,
+            event_detail_scroll: 0,
             modal: Modal::None,
             namespaces: vec![],
             namespace_list_state: ListState::default(),
@@ -111,7 +132,13 @@ impl App {
             active_pane: ActivePane::Jobs,
             error: None,
             refresh_interval_secs: 10,
+            content_area_height: 24,
         }
+    }
+
+    fn page_size(&self) -> usize {
+        // content_area_height minus borders (2) and table header row (1).
+        self.content_area_height.saturating_sub(3).max(1) as usize
     }
 
     fn last_refresh_elapsed(&self) -> Option<Duration> {
@@ -150,10 +177,10 @@ impl App {
     }
 
     fn monitor_scroll_down(&mut self) {
-        if self.monitor_lines.is_empty() {
+        if self.monitor_entries.is_empty() {
             return;
         }
-        let last = self.monitor_lines.len() - 1;
+        let last = self.monitor_entries.len() - 1;
         let i = match self.monitor_list_state.selected() {
             Some(i) => (i + 1).min(last),
             None => 0,
@@ -163,7 +190,7 @@ impl App {
     }
 
     fn monitor_scroll_up(&mut self) {
-        if self.monitor_lines.is_empty() {
+        if self.monitor_entries.is_empty() {
             return;
         }
         let i = match self.monitor_list_state.selected() {
@@ -174,26 +201,89 @@ impl App {
         self.monitor_auto_scroll = false;
     }
 
+    fn page_down(&mut self) {
+        let page = self.page_size();
+        match self.active_pane {
+            ActivePane::Deployments => {
+                nav_page_down(&mut self.deployments_table_state, self.deployments.len(), page)
+            }
+            ActivePane::DeploymentAllocations | ActivePane::Allocations => {
+                nav_page_down(&mut self.allocations_table_state, self.allocations.len(), page)
+            }
+            ActivePane::Jobs => nav_page_down(&mut self.jobs_table_state, self.jobs.len(), page),
+            ActivePane::Monitor => {
+                if !self.monitor_entries.is_empty() {
+                    let last = self.monitor_entries.len() - 1;
+                    let i = self
+                        .monitor_list_state
+                        .selected()
+                        .unwrap_or(0)
+                        .saturating_add(page)
+                        .min(last);
+                    self.monitor_list_state.select(Some(i));
+                    self.monitor_auto_scroll = i == last;
+                }
+            }
+        }
+    }
+
+    fn page_up(&mut self) {
+        let page = self.page_size();
+        match self.active_pane {
+            ActivePane::Deployments => {
+                nav_page_up(&mut self.deployments_table_state, self.deployments.len(), page)
+            }
+            ActivePane::DeploymentAllocations | ActivePane::Allocations => {
+                nav_page_up(&mut self.allocations_table_state, self.allocations.len(), page)
+            }
+            ActivePane::Jobs => nav_page_up(&mut self.jobs_table_state, self.jobs.len(), page),
+            ActivePane::Monitor => {
+                if !self.monitor_entries.is_empty() {
+                    let i = self
+                        .monitor_list_state
+                        .selected()
+                        .unwrap_or(0)
+                        .saturating_sub(page);
+                    self.monitor_list_state.select(Some(i));
+                    self.monitor_auto_scroll = false;
+                }
+            }
+        }
+    }
+
     fn monitor_scroll_end(&mut self) {
-        if !self.monitor_lines.is_empty() {
+        if !self.monitor_entries.is_empty() {
             self.monitor_list_state
-                .select(Some(self.monitor_lines.len() - 1));
+                .select(Some(self.monitor_entries.len() - 1));
         }
         self.monitor_auto_scroll = true;
     }
 
-    fn push_monitor_line(&mut self, line: String) {
-        if self.monitor_lines.len() >= MONITOR_MAX_LINES {
-            self.monitor_lines.pop_front();
+    fn push_monitor_entry(&mut self, entry: MonitorEntry) {
+        if self.monitor_entries.len() >= MONITOR_MAX_LINES {
+            self.monitor_entries.pop_front();
             // Adjust selection to stay on same content after front removal.
             if let Some(i) = self.monitor_list_state.selected() {
                 self.monitor_list_state.select(Some(i.saturating_sub(1)));
             }
         }
-        self.monitor_lines.push_back(line);
+        self.monitor_entries.push_back(entry);
         if self.monitor_auto_scroll {
             self.monitor_list_state
-                .select(Some(self.monitor_lines.len() - 1));
+                .select(Some(self.monitor_entries.len() - 1));
+        }
+    }
+
+    fn open_event_detail(&mut self) {
+        if let Some(i) = self.monitor_list_state.selected()
+            && let Some(entry) = self.monitor_entries.get(i) {
+                let pretty = if entry.raw.is_null() {
+                    entry.display.clone()
+                } else {
+                    serde_json::to_string_pretty(&entry.raw).unwrap_or_else(|_| entry.display.clone())
+                };
+                self.event_detail_scroll = 0;
+                self.modal = Modal::EventDetail(pretty);
         }
     }
 
@@ -207,10 +297,11 @@ impl App {
 
     fn confirm_namespace(&mut self) {
         if let Some(i) = self.namespace_list_state.selected()
-            && let Some(ns) = self.namespaces.get(i) {
-                self.selected_namespace = ns.clone();
-                self.jobs_last_refresh = Instant::now() - Duration::from_secs(60);
-            }
+            && let Some(ns) = self.namespaces.get(i)
+        {
+            self.selected_namespace = ns.clone();
+            self.jobs_last_refresh = Instant::now() - Duration::from_secs(60);
+        }
         self.modal = Modal::None;
     }
 
@@ -219,7 +310,11 @@ impl App {
         if !self.namespaces_loaded {
             self.namespaces_need_load = true;
         }
-        if let Some(i) = self.namespaces.iter().position(|n| n == &self.selected_namespace) {
+        if let Some(i) = self
+            .namespaces
+            .iter()
+            .position(|n| n == &self.selected_namespace)
+        {
             self.namespace_list_state.select(Some(i));
         } else if !self.namespaces.is_empty() {
             self.namespace_list_state.select(Some(0));
@@ -227,8 +322,12 @@ impl App {
     }
 
     fn open_deployment_allocations(&mut self) {
-        let Some(idx) = self.deployments_table_state.selected() else { return };
-        let Some(dep) = self.deployments.get(idx) else { return };
+        let Some(idx) = self.deployments_table_state.selected() else {
+            return;
+        };
+        let Some(dep) = self.deployments.get(idx) else {
+            return;
+        };
         self.current_deployment = Some(dep.clone());
         self.current_job = None;
         self.allocations = vec![];
@@ -259,17 +358,46 @@ trait NavState {
 }
 
 impl NavState for TableState {
-    fn get_selected(&self) -> Option<usize> { self.selected() }
-    fn set_selected(&mut self, idx: Option<usize>) { self.select(idx); }
+    fn get_selected(&self) -> Option<usize> {
+        self.selected()
+    }
+    fn set_selected(&mut self, idx: Option<usize>) {
+        self.select(idx);
+    }
 }
 
 impl NavState for ListState {
-    fn get_selected(&self) -> Option<usize> { self.selected() }
-    fn set_selected(&mut self, idx: Option<usize>) { self.select(idx); }
+    fn get_selected(&self) -> Option<usize> {
+        self.selected()
+    }
+    fn set_selected(&mut self, idx: Option<usize>) {
+        self.select(idx);
+    }
+}
+
+fn nav_page_down(state: &mut dyn NavState, len: usize, page: usize) {
+    if len == 0 {
+        return;
+    }
+    let i = match state.get_selected() {
+        Some(i) => (i + page).min(len - 1),
+        None => page.min(len - 1),
+    };
+    state.set_selected(Some(i));
+}
+
+fn nav_page_up(state: &mut dyn NavState, len: usize, page: usize) {
+    if len == 0 {
+        return;
+    }
+    let i = state.get_selected().unwrap_or(0).saturating_sub(page);
+    state.set_selected(Some(i));
 }
 
 fn nav_next(state: &mut dyn NavState, len: usize) {
-    if len == 0 { return; }
+    if len == 0 {
+        return;
+    }
     let i = match state.get_selected() {
         Some(i) => (i + 1) % len,
         None => 0,
@@ -278,9 +406,17 @@ fn nav_next(state: &mut dyn NavState, len: usize) {
 }
 
 fn nav_previous(state: &mut dyn NavState, len: usize) {
-    if len == 0 { return; }
+    if len == 0 {
+        return;
+    }
     let i = match state.get_selected() {
-        Some(i) => if i == 0 { len - 1 } else { i - 1 },
+        Some(i) => {
+            if i == 0 {
+                len - 1
+            } else {
+                i - 1
+            }
+        }
         None => 0,
     };
     state.set_selected(Some(i));
@@ -333,6 +469,7 @@ fn ui(frame: &mut Frame, app: &mut App) {
         Constraint::Length(1), // status bar
     ])
     .split(area);
+    app.content_area_height = chunks[1].height;
 
     // Tab bar — Allocations is a sub-view of Jobs, so Jobs tab stays selected
     let tab_index = match app.active_pane {
@@ -342,14 +479,22 @@ fn ui(frame: &mut Frame, app: &mut App) {
     };
     let ns_label = format!(" {} ", app.selected_namespace);
     let ns_width = ns_label.len() as u16 + 2; // +2 for borders
-    let tab_row = Layout::horizontal([Constraint::Min(0), Constraint::Length(ns_width)])
-        .split(chunks[0]);
-    let tabs = Tabs::new(vec!["Jobs", "Deployments", "Monitor"])
+    let tab_row =
+        Layout::horizontal([Constraint::Min(0), Constraint::Length(ns_width)]).split(chunks[0]);
+    let tabs = Tabs::new(vec!["Jobs", "Deployments", "Events"])
         .block(Block::default().borders(Borders::ALL).title(" Nomad TUI "))
         .select(tab_index)
-        .highlight_style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD));
+        .highlight_style(
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        );
     frame.render_widget(tabs, tab_row[0]);
-    let ns_color = if app.selected_namespace == "prod" { Color::Red } else { Color::Green };
+    let ns_color = if app.selected_namespace == "prod" {
+        Color::Red
+    } else {
+        Color::Green
+    };
     let ns_widget = Paragraph::new(ns_label)
         .style(Style::default().fg(ns_color).add_modifier(Modifier::BOLD))
         .block(Block::default().borders(Borders::ALL));
@@ -364,11 +509,10 @@ fn ui(frame: &mut Frame, app: &mut App) {
     }
 
     // Help bar
-    let show_popup = matches!(app.modal, Modal::NamespaceSelector);
-    let help = if show_popup {
-        "  \u{2191}/\u{2193} Navigate   Enter Select   Esc Cancel"
-    } else {
-        match app.active_pane {
+    let help = match &app.modal {
+        Modal::EventDetail(_) => "  \u{2191}/\u{2193} Scroll   PgUp/PgDn   Esc/Enter/q Close",
+        Modal::NamespaceSelector => "  \u{2191}/\u{2193} Navigate   Enter Select   Esc Cancel",
+        Modal::None => match app.active_pane {
             ActivePane::Deployments => {
                 "  Tab Switch pane   \u{2191}/\u{2193} Navigate   Enter Allocations   f Filter   r Refresh   q Quit"
             }
@@ -381,10 +525,8 @@ fn ui(frame: &mut Frame, app: &mut App) {
             ActivePane::Allocations => {
                 "  Esc Back   \u{2191}/\u{2193} Navigate   R Restart   r Refresh   q Quit"
             }
-            ActivePane::Monitor => {
-                "  Tab Switch pane   \u{2191}/\u{2193} Scroll   G End   q Quit"
-            }
-        }
+            ActivePane::Monitor => "  Tab Switch pane   \u{2191}/\u{2193} Scroll   Enter Detail   G End   q Quit",
+        },
     };
     frame.render_widget(
         Paragraph::new(help).style(Style::default().fg(Color::DarkGray)),
@@ -405,23 +547,45 @@ fn ui(frame: &mut Frame, app: &mut App) {
         chunks[3],
     );
 
-    if show_popup {
-        render_namespace_popup(frame, app, area);
+    match &app.modal {
+        Modal::NamespaceSelector => render_namespace_popup(frame, app, area),
+        Modal::EventDetail(json) => render_event_detail(frame, json.clone(), app.event_detail_scroll, area),
+        Modal::None => {}
     }
 }
 
 fn render_deployments(frame: &mut Frame, app: &mut App, area: Rect) {
     let header = Row::new(vec![
-        Cell::from("Job").style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-        Cell::from("ID").style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-        Cell::from("Version")
-            .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-        Cell::from("Namespace")
-            .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-        Cell::from("Status")
-            .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-        Cell::from("Description")
-            .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+        Cell::from("Job").style(
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Cell::from("ID").style(
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Cell::from("Version").style(
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Cell::from("Namespace").style(
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Cell::from("Status").style(
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Cell::from("Description").style(
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
     ])
     .height(1);
 
@@ -444,11 +608,18 @@ fn render_deployments(frame: &mut Frame, app: &mut App, area: Rect) {
         })
         .collect();
 
-    let filter_label = if app.deployments_filter_running { " [running] " } else { " [all] " };
+    let filter_label = if app.deployments_filter_running {
+        " [running] "
+    } else {
+        " [all] "
+    };
     let title = if let Some(err) = &app.error {
         format!(" Deployments — Error: {err} ")
     } else {
-        format!(" Deployments ({} total){filter_label}", app.deployments.len())
+        format!(
+            " Deployments ({} total){filter_label}",
+            app.deployments.len()
+        )
     };
 
     let table = Table::new(
@@ -471,16 +642,36 @@ fn render_deployments(frame: &mut Frame, app: &mut App, area: Rect) {
 
 fn render_jobs(frame: &mut Frame, app: &mut App, area: Rect) {
     let header = Row::new(vec![
-        Cell::from("Name").style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-        Cell::from("Type").style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-        Cell::from("Namespace")
-            .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-        Cell::from("Status")
-            .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-        Cell::from("Priority")
-            .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-        Cell::from("Datacenters")
-            .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+        Cell::from("Name").style(
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Cell::from("Type").style(
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Cell::from("Namespace").style(
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Cell::from("Status").style(
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Cell::from("Priority").style(
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Cell::from("Datacenters").style(
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
     ])
     .height(1);
 
@@ -533,16 +724,36 @@ fn render_jobs(frame: &mut Frame, app: &mut App, area: Rect) {
 
 fn render_allocations(frame: &mut Frame, app: &mut App, area: Rect) {
     let header = Row::new(vec![
-        Cell::from("Name").style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-        Cell::from("Task Group")
-            .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-        Cell::from("Node")
-            .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-        Cell::from("Client Status")
-            .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-        Cell::from("Desired")
-            .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-        Cell::from("ID").style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+        Cell::from("Name").style(
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Cell::from("Task Group").style(
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Cell::from("Node").style(
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Cell::from("Client Status").style(
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Cell::from("Desired").style(
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Cell::from("ID").style(
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
     ])
     .height(1);
 
@@ -578,7 +789,10 @@ fn render_allocations(frame: &mut Frame, app: &mut App, area: Rect) {
     let title = if let Some(err) = &app.error {
         format!(" Allocations [{job_name}] — Error: {err} ")
     } else {
-        format!(" Allocations [{job_name}] ({} total) ", app.allocations.len())
+        format!(
+            " Allocations [{job_name}] ({} total) ",
+            app.allocations.len()
+        )
     };
 
     let table = Table::new(
@@ -608,20 +822,43 @@ fn render_deployment_allocations(frame: &mut Frame, app: &mut App, area: Rect) {
     let title = if let Some(err) = &app.error {
         format!(" Allocations [deployment: {dep_label}] — Error: {err} ")
     } else {
-        format!(" Allocations [deployment: {dep_label}] ({} total) ", app.allocations.len())
+        format!(
+            " Allocations [deployment: {dep_label}] ({} total) ",
+            app.allocations.len()
+        )
     };
 
     let header = Row::new(vec![
-        Cell::from("Name").style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-        Cell::from("Task Group")
-            .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-        Cell::from("Node")
-            .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-        Cell::from("Client Status")
-            .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-        Cell::from("Desired")
-            .style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
-        Cell::from("ID").style(Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+        Cell::from("Name").style(
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Cell::from("Task Group").style(
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Cell::from("Node").style(
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Cell::from("Client Status").style(
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Cell::from("Desired").style(
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Cell::from("ID").style(
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ),
     ])
     .height(1);
 
@@ -669,15 +906,19 @@ fn render_deployment_allocations(frame: &mut Frame, app: &mut App, area: Rect) {
 
 fn render_monitor(frame: &mut Frame, app: &mut App, area: Rect) {
     let items: Vec<ListItem> = app
-        .monitor_lines
+        .monitor_entries
         .iter()
-        .map(|line| {
+        .map(|entry| {
+            let line = &entry.display;
             let color = log_level_color(line);
-            ListItem::new(Line::from(Span::styled(line.clone(), Style::default().fg(color))))
+            ListItem::new(Line::from(Span::styled(
+                line.clone(),
+                Style::default().fg(color),
+            )))
         })
         .collect();
 
-    let title = format!(" Monitor ({} lines) ", app.monitor_lines.len());
+    let title = format!(" Monitor ({} lines) ", app.monitor_entries.len());
     let list = List::new(items)
         .block(Block::default().borders(Borders::ALL).title(title))
         .highlight_style(Style::default().add_modifier(Modifier::REVERSED));
@@ -717,22 +958,50 @@ fn render_namespace_popup(frame: &mut Frame, app: &mut App, area: Rect) {
     frame.render_stateful_widget(list, popup_area, &mut app.namespace_list_state);
 }
 
+fn render_event_detail(frame: &mut Frame, json: String, scroll: u16, area: Rect) {
+    let popup_area = centered_rect(80, area.height.saturating_sub(4), area);
+    frame.render_widget(Clear, popup_area);
+    let para = Paragraph::new(json)
+        .block(Block::default().borders(Borders::ALL).title(" Event Detail "))
+        .scroll((scroll, 0))
+        .wrap(ratatui::widgets::Wrap { trim: false });
+    frame.render_widget(para, popup_area);
+}
+
 /// Background task: streams agent monitor logs and forwards lines to `tx`.
 /// Reconnects after `reconnect_secs` when the stream ends or errors.
-async fn run_monitor(client: NomadClient, tx: mpsc::Sender<String>, reconnect_secs: u64) {
+fn status_entry(msg: String) -> MonitorEntry {
+    MonitorEntry { display: msg, raw: serde_json::Value::Null }
+}
+
+async fn run_monitor(
+    client: NomadClient,
+    tx: mpsc::Sender<MonitorEntry>,
+    reconnect_secs: u64,
+    topics: Vec<String>,
+) {
+    let mut last_index: u64 = 0;
     loop {
-        let send = |msg: String| tx.send(msg);
-        let _ = send(format!("--- connecting to {}/v1/agent/monitor ---", client.base_url)).await;
-        match stream_monitor_once(&client, &tx).await {
-            Ok(()) => {
-                let _ = send(format!(
-                    "--- stream ended, reconnecting in {reconnect_secs}s ---"
-                )).await;
+        let _ = tx
+            .send(status_entry(format!(
+                "--- connecting to event stream (index={last_index}) ---"
+            )))
+            .await;
+        match stream_events_once(&client, &tx, &topics, last_index).await {
+            Ok(idx) => {
+                last_index = idx;
+                let _ = tx
+                    .send(status_entry(format!(
+                        "--- stream ended, reconnecting in {reconnect_secs}s ---"
+                    )))
+                    .await;
             }
             Err(e) => {
-                let _ = send(format!(
-                    "--- monitor error: {e}, reconnecting in {reconnect_secs}s ---"
-                )).await;
+                let _ = tx
+                    .send(status_entry(format!(
+                        "--- event stream error: {e}, reconnecting in {reconnect_secs}s ---"
+                    )))
+                    .await;
             }
         }
         if tx.is_closed() {
@@ -742,34 +1011,143 @@ async fn run_monitor(client: NomadClient, tx: mpsc::Sender<String>, reconnect_se
     }
 }
 
-async fn stream_monitor_once(
+async fn stream_events_once(
     client: &NomadClient,
-    tx: &mpsc::Sender<String>,
-) -> anyhow::Result<()> {
+    tx: &mpsc::Sender<MonitorEntry>,
+    topics: &[String],
+    start_index: u64,
+) -> anyhow::Result<u64> {
     use futures_util::TryStreamExt;
     use tokio::io::{AsyncBufReadExt, BufReader};
     use tokio_util::io::StreamReader;
 
-    let resp = client.monitor_response().await?;
-    let byte_stream = resp
-        .bytes_stream()
-        .map_err(std::io::Error::other);
+    let resp = client.event_stream_response(topics, start_index).await?;
+    let byte_stream = resp.bytes_stream().map_err(std::io::Error::other);
     let mut lines = BufReader::new(StreamReader::new(byte_stream)).lines();
+    let mut last_index = start_index;
 
     while let Some(line) = lines.next_line().await? {
-        if !line.trim().is_empty() && tx.send(line).await.is_err() {
-            return Ok(());
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed == "{}" {
+            continue;
+        }
+        let (index, messages) = parse_event_frame(trimmed);
+        if index > 0 {
+            last_index = index;
+        }
+        for msg in messages {
+            if tx.send(msg).await.is_err() {
+                return Ok(last_index);
+            }
         }
     }
-    Ok(())
+    Ok(last_index)
+}
+
+fn parse_event_frame(line: &str) -> (u64, Vec<MonitorEntry>) {
+    use serde::Deserialize;
+    use std::collections::HashMap;
+
+    #[derive(Deserialize)]
+    struct Frame {
+        #[serde(rename = "Index", default)]
+        index: u64,
+        #[serde(rename = "Events", default)]
+        events: Vec<EventItem>,
+    }
+    #[derive(Deserialize)]
+    struct EventItem {
+        #[serde(rename = "Topic", default)]
+        topic: String,
+        #[serde(rename = "Type", default)]
+        r#type: String,
+        #[serde(rename = "Key", default)]
+        key: String,
+        #[serde(rename = "Namespace", default)]
+        namespace: String,
+        #[serde(rename = "Payload", default)]
+        payload: serde_json::Value,
+    }
+    #[derive(Deserialize)]
+    struct TaskState {
+        #[serde(rename = "State", default)]
+        state: String,
+    }
+    #[derive(Deserialize)]
+    struct AllocInfo {
+        #[serde(rename = "Name", default)]
+        name: String,
+        #[serde(rename = "TaskStates", default)]
+        task_states: HashMap<String, TaskState>,
+    }
+
+    let Ok(frame) = serde_json::from_str::<Frame>(line) else {
+        return (0, vec![status_entry(line.to_string())]);
+    };
+    if frame.events.is_empty() {
+        return (frame.index, vec![]);
+    }
+    // Keep raw JSON of each event for the detail view.
+    let Ok(raw_frame) = serde_json::from_str::<serde_json::Value>(line) else {
+        return (frame.index, vec![]);
+    };
+    let raw_events = raw_frame["Events"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+
+    let now = chrono::Local::now().format("%H:%M:%S");
+    let entries = frame
+        .events
+        .iter()
+        .zip(raw_events.into_iter().chain(std::iter::repeat(serde_json::Value::Null)))
+        .map(|(e, raw)| {
+            let ns = if e.namespace.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", e.namespace)
+            };
+
+            // For allocation events, enrich with alloc name and task states.
+            let display = if e.topic == "Allocation"
+                && let Ok(alloc) = serde_json::from_value::<AllocInfo>(
+                    e.payload.get("Allocation").cloned().unwrap_or_default(),
+                ) {
+                let mut tasks: Vec<String> = alloc
+                    .task_states
+                    .iter()
+                    .map(|(name, ts)| format!("{name}:{}", ts.state))
+                    .collect();
+                tasks.sort();
+                let label = if alloc.name.is_empty() { &e.key } else { &alloc.name };
+                let tasks_str = if tasks.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", tasks.join(", "))
+                };
+                format!("{now} [{}/{}]{ns} {label}{tasks_str}", e.topic, e.r#type)
+            } else {
+                format!("{now} [{}/{}]{ns} {}", e.topic, e.r#type, e.key)
+            };
+
+            MonitorEntry { display, raw }
+        })
+        .collect();
+    (frame.index, entries)
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    let cli = Cli::parse();
     let client = NomadClient::from_env()?;
 
-    let (monitor_tx, mut monitor_rx) = mpsc::channel::<String>(256);
-    tokio::spawn(run_monitor(client.clone(), monitor_tx, MONITOR_RECONNECT_SECS));
+    let (monitor_tx, mut monitor_rx) = mpsc::channel::<MonitorEntry>(256);
+    tokio::spawn(run_monitor(
+        client.clone(),
+        monitor_tx,
+        MONITOR_RECONNECT_SECS,
+        cli.topics,
+    ));
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -785,8 +1163,8 @@ async fn main() -> Result<()> {
         let refresh_interval = Duration::from_secs(app.refresh_interval_secs);
 
         // Drain monitor channel
-        while let Ok(line) = monitor_rx.try_recv() {
-            app.push_monitor_line(line);
+        while let Ok(entry) = monitor_rx.try_recv() {
+            app.push_monitor_entry(entry);
         }
 
         // Refresh deployments
@@ -797,7 +1175,10 @@ async fn main() -> Result<()> {
                 Ok(mut deployments) => {
                     deployments.sort_unstable_by(|a, b| b.create_index.cmp(&a.create_index));
                     app.deployments = if app.deployments_filter_running {
-                        deployments.into_iter().filter(|d| d.status == "running").collect()
+                        deployments
+                            .into_iter()
+                            .filter(|d| d.status == "running")
+                            .collect()
                     } else {
                         deployments
                     };
@@ -876,8 +1257,7 @@ async fn main() -> Result<()> {
         if app.namespaces_need_load {
             match client.list_namespaces().await {
                 Ok(namespaces) => {
-                    let mut names: Vec<String> =
-                        namespaces.into_iter().map(|n| n.name).collect();
+                    let mut names: Vec<String> = namespaces.into_iter().map(|n| n.name).collect();
                     names.sort();
                     names.insert(0, "*".to_string());
                     let selected_idx = names
@@ -901,8 +1281,16 @@ async fn main() -> Result<()> {
                 if key.kind != KeyEventKind::Press {
                     continue;
                 }
-                let popup_open = matches!(app.modal, Modal::NamespaceSelector);
-                if popup_open {
+                if matches!(app.modal, Modal::EventDetail(_)) {
+                    match key.code {
+                        KeyCode::Esc | KeyCode::Char('q') | KeyCode::Enter => app.modal = Modal::None,
+                        KeyCode::Down | KeyCode::Char('j') => app.event_detail_scroll = app.event_detail_scroll.saturating_add(1),
+                        KeyCode::Up | KeyCode::Char('k') => app.event_detail_scroll = app.event_detail_scroll.saturating_sub(1),
+                        KeyCode::PageDown => app.event_detail_scroll = app.event_detail_scroll.saturating_add(app.page_size() as u16),
+                        KeyCode::PageUp => app.event_detail_scroll = app.event_detail_scroll.saturating_sub(app.page_size() as u16),
+                        _ => {}
+                    }
+                } else if matches!(app.modal, Modal::NamespaceSelector) {
                     match key.code {
                         KeyCode::Esc => app.modal = Modal::None,
                         KeyCode::Enter => app.confirm_namespace(),
@@ -939,6 +1327,8 @@ async fn main() -> Result<()> {
                             ActivePane::Allocations => app.allocations_previous(),
                             ActivePane::Monitor => app.monitor_scroll_up(),
                         },
+                        KeyCode::PageDown => app.page_down(),
+                        KeyCode::PageUp => app.page_up(),
                         KeyCode::Char('G') => {
                             if app.active_pane == ActivePane::Monitor {
                                 app.monitor_scroll_end();
@@ -949,6 +1339,8 @@ async fn main() -> Result<()> {
                                 app.open_allocations();
                             } else if app.active_pane == ActivePane::Deployments {
                                 app.open_deployment_allocations();
+                            } else if app.active_pane == ActivePane::Monitor {
+                                app.open_event_detail();
                             }
                         }
                         KeyCode::Char('f') => {

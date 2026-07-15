@@ -158,8 +158,23 @@ impl NomadClient {
         Ok(self.get(&url).send().await?.json::<Vec<Job>>().await?)
     }
 
-    pub async fn monitor_response(&self) -> Result<reqwest::Response> {
-        let url = format!("{}/v1/agent/monitor?log_level=debug", self.base_url);
+    pub async fn event_stream_response(
+        &self,
+        topics: &[String],
+        index: u64,
+    ) -> Result<reqwest::Response> {
+        let mut params: Vec<String> = topics
+            .iter()
+            .map(|t| format!("topic={}", t))
+            .collect();
+        if index > 0 {
+            params.push(format!("index={}", index));
+        }
+        let url = if params.is_empty() {
+            format!("{}/v1/event/stream", self.base_url)
+        } else {
+            format!("{}/v1/event/stream?{}", self.base_url, params.join("&"))
+        };
         Ok(self.get(&url).send().await?)
     }
 
